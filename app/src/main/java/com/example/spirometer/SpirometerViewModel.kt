@@ -15,6 +15,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class SpirometerViewModel(app: Application) : AndroidViewModel(app) {
     private val ble = BleSpirometerClient(app.applicationContext)
@@ -46,6 +48,8 @@ class SpirometerViewModel(app: Application) : AndroidViewModel(app) {
     private var captureJob: Job? = null
     private var captured = mutableListOf<CapturedSample>()
 
+    private val historyWriteMutex = Mutex()
+
     private val _isCapturing = kotlinx.coroutines.flow.MutableStateFlow(false)
     val isCapturing: StateFlow<Boolean> = _isCapturing
 
@@ -57,8 +61,16 @@ class SpirometerViewModel(app: Application) : AndroidViewModel(app) {
         // Append samples to capture list when capture mode is active.
         viewModelScope.launch {
             ble.incomingLines.collect { line ->
-                if (!_isCapturing.value) return@collect
-                captured.add(CapturedSample(System.currentTimeMillis(), line))
+                val receivedAt = System.currentTimeMillis()
+
+                if (_isCapturing.value) {
+                    captured.add(CapturedSample(receivedAt, line))
+                }
+
+                // Persist results immediately on receipt; do not wait for the user to press
+                // "Get results".
+                val parsed = parseEsp32Result(line) ?: return@collect
+                persistIncomingResultAndDeleteFromDevice(receivedAt, parsed)
             }
         }
 
@@ -182,37 +194,20 @@ class SpirometerViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun stopCaptureAndPersistIfAny() {
         _isCapturing.value = false
 
-        val parsed = captured.mapNotNull { cs ->
-            parseEsp32Result(cs.payload)?.let { r -> cs.timestampMs to r }
-        }.toMutableList()
+        // We now persist on receipt (see incomingLines collector above). Keep the capture window
+        // purely as a UI affordance for "refresh".
+        captured.clear()
+    }
 
-        if (parsed.isEmpty()) {
-            // Fallback: if the device responded slightly before/after the capture window,
-            // at least try to persist the most recent line we have using "now" as receive time.
-            latestSample.value?.let { maybeLine ->
-                parseEsp32Result(maybeLine)?.let { r ->
-                    parsed.add(System.currentTimeMillis() to r)
-                }
-            }
-        }
+    private suspend fun persistIncomingResultAndDeleteFromDevice(receivedAt: Long, r: Esp32Result) {
+        // Always request deletion on the device to avoid repeated resend loops.
+        // Persist first (best-effort) so we don't drop results if delete succeeds.
+        historyWriteMutex.withLock {
+            val existing = historyStore.history.first()
+            val existingById = existing.associateBy { it.id }
+            val existingIds = existingById.keys.toMutableSet()
 
-        if (parsed.isEmpty()) return
-
-        val parsedUniqueById = parsed
-            .distinctBy { (_, r) -> r.id }
-
-        val incomingIdsToDelete = parsedUniqueById.map { (_, r) -> r.id }
-
-        val existing = sessions.value
-        val existingById = existing.associateBy { it.id }
-        val existingIds = existingById.keys.toMutableSet()
-
-        val toAdd = mutableListOf<SpirometerSession>()
-
-        parsedUniqueById.forEach { (receivedAt, r) ->
-            val startedAt = receivedAt
             val existingSameId = existingById[r.id]
-
             val finalId = when {
                 existingSameId == null -> r.id
                 sameData(existingSameId, r) -> null // exact duplicate; don't add to history
@@ -220,32 +215,24 @@ class SpirometerViewModel(app: Application) : AndroidViewModel(app) {
             }
 
             if (finalId != null) {
-                existingIds.add(finalId)
-                toAdd.add(
-                    SpirometerSession(
-                        id = finalId,
-                        startedAt = startedAt,
-                        endedAt = startedAt + r.durationMs,
-                        sampleCount = 1,
-                        deviceStartMs = null,
-                        deviceDurationMs = r.durationMs,
-                        ir1Detected = r.ir1Detected,
-                        ir2Detected = r.ir2Detected,
-                        ir3Detected = r.ir3Detected,
-                        notes = r.raw,
-                    )
+                val startedAt = receivedAt
+                val session = SpirometerSession(
+                    id = finalId,
+                    startedAt = startedAt,
+                    endedAt = startedAt + r.durationMs,
+                    sampleCount = 1,
+                    deviceStartMs = null,
+                    deviceDurationMs = r.durationMs,
+                    ir1Detected = r.ir1Detected,
+                    ir2Detected = r.ir2Detected,
+                    ir3Detected = r.ir3Detected,
+                    notes = r.raw,
                 )
+                historyStore.replaceHistory(listOf(session) + existing)
             }
         }
 
-        if (toAdd.isNotEmpty()) {
-            historyStore.replaceHistory(toAdd + existing)
-        }
-
-        // Ask the device to delete any sample we have received, even if it's a duplicate on the phone.
-        incomingIdsToDelete.forEach { id ->
-            ble.sendDeleteSampleCommand(id)
-        }
+        ble.sendDeleteSampleCommand(r.id)
     }
 
     private fun parseEsp32Result(rawLine: String): Esp32Result? {

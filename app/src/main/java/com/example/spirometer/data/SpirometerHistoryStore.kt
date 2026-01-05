@@ -5,8 +5,10 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -18,7 +20,9 @@ class SpirometerHistoryStore(
     private val historyKey = stringPreferencesKey("@spirometer/history")
 
     val history: Flow<List<SpirometerSession>> = context.dataStore.data.map { prefs ->
-        decodeSessions(prefs[historyKey])
+        withContext(Dispatchers.Default) {
+            decodeSessions(prefs[historyKey])
+        }
     }
 
     suspend fun replaceHistory(sessions: List<SpirometerSession>) {
